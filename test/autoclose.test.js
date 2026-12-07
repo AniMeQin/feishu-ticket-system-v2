@@ -116,7 +116,7 @@ test('only automatically closed expired cards can be replaced; permission errors
 });
 test('existing SLA schedule runs auto close and the manual endpoint stays authenticated',async()=>{
   const f=fixture(); let ran=0;
-  f.service.autoCloseDue=async()=>{ran++;return {closed:0};};
+  f.service.autoCloseDue=async()=>{ran++;return {closed:0,failed:0,notificationFailed:0};};
   await f.service.checkSla(); assert.equal(ran,1);
   const saved=config.internalJobToken;config.internalJobToken='test-job-token';
   try{
@@ -147,4 +147,28 @@ test('large batches are bounded and remaining candidates are reported',async()=>
   f.repo.update=async(id,update)=>({record_id:id,fields:{...fields(),...update}});
   const result=await f.service.autoCloseDue({records,now});
   assert.equal(result.closed,5); assert.equal(result.deferred,3);
+});
+
+test('SLA reports close and notification failures while retaining successful closes', async () => {
+  const f = fixture();
+  f.service.autoCloseDue = async () => ({ closed: 2, failed: 1, notificationFailed: 1 });
+  const result = await f.service.checkSla();
+  assert.equal(result.failed, 2);
+  assert.equal(result.autoClose.closed, 2);
+  assert.equal(result.autoClose.notificationFailed, 1);
+});
+
+test('manual close endpoint signals partial failure when only notification fails', async (t) => {
+  const original = config.internalJobToken;
+  config.internalJobToken = 'test-job-token';
+  t.after(() => { config.internalJobToken = original; });
+  const handler = createHandler({ autoCloseDue: async () => ({ closed: 1, failed: 0, notificationFailed: 1 }) });
+  const req = Readable.from([]);
+  req.method = 'POST';
+  req.url = '/jobs/auto-close';
+  req.headers = { authorization: 'Bearer test-job-token' };
+  const response = await handler(req);
+  assert.equal(response.status, 500);
+  assert.equal(response.body.msg, 'partial_failure');
+  assert.equal(response.body.data.closed, 1);
 });

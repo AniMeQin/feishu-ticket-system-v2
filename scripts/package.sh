@@ -1,0 +1,12 @@
+#!/bin/sh
+# Build a fresh archive so rebuilding cannot retain entries from an older ZIP.
+set -eu
+cd "$(dirname "$0")/.."
+tmpdir=$(mktemp -d "./.package.XXXXXX")
+trap 'rm -f "$tmpdir/bundle.zip"; rmdir "$tmpdir"' EXIT
+zip -q "$tmpdir/bundle.zip" app.js package.json scf_bootstrap \
+  src/cards.js src/config.js src/domain.js src/feishu.js \
+  src/repository.js src/server.js src/ticket-service.js src/time.js \
+  docs/使用教程.md docs/字段与部署.md docs/系统运转逻辑.md docs/运维与故障排查.md \
+  docs/版本变更与已修复问题.md docs/1.1.11修复与验收.md docs/1.1.12自动关闭与部署.md
+mv -f "$tmpdir/bundle.zip" feishu-ticket-system-lite.zip

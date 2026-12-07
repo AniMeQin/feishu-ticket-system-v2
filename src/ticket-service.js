@@ -736,7 +736,7 @@ class TicketService {
             () => this.feishu.sendCardToChat(
               config.itChatId,
               cards.cardFor(record.record_id, fields),
-              stableUuid(`repair-${domain.versionOf(fields)}`, record.record_id)
+              stableUuid(status === STATUS.pending ? "ticket" : `repair-${domain.versionOf(fields)}`, record.record_id)
             ),
             { recordId: record.record_id, operation: "repair_group_card" }
           );
@@ -861,6 +861,7 @@ class TicketService {
     );
     const result = { scanned: records.length, breached: 0, alerted: 0, failed: 0 };
     result.autoClose = await this.autoCloseDue({ records, deadlineAt });
+    result.failed = result.autoClose.failed + result.autoClose.notificationFailed;
     for (const record of records) {
       try {
         const before = record.fields || {};

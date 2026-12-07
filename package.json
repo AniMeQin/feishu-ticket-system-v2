@@ -8,7 +8,7 @@
     "start": "node src/server.js",
     "test": "node --test",
     "check": "node --check app.js && node --check src/server.js && node --check src/ticket-service.js && node --check src/domain.js && node --check src/feishu.js && node --check src/repository.js && node --check src/cards.js && node --check src/time.js && node --check src/config.js",
-    "zip": "zip -r -FS feishu-ticket-system-lite.zip app.js package.json scf_bootstrap src docs -x '*.DS_Store' '*/._*'"
+    "zip": "sh scripts/package.sh"
   },
   "dependencies": {},
   "engines": {

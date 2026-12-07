@@ -37,7 +37,8 @@ function formatTicketDate(input = new Date()) {
 function normalizeDateTimeText(value) {
   let text = String(value).trim();
   text = text
-    .replace(/[年\/.]/g, "-")
+    .replace(/^(\d{4})[.](\d{1,2})[.](\d{1,2})/, "$1-$2-$3")
+    .replace(/[年\/]/g, "-")
     .replace(/[月]/g, "-")
     .replace(/[日号]/g, " ")
     .replace(/[时点]/g, ":")
@@ -45,10 +46,7 @@ function normalizeDateTimeText(value) {
     .replace(/秒/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  const match = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i);
-  if (!match) return text;
-  const [, year, month, day, hour = "00", minute = "00", second = "00", timezone = ""] = match;
-  return `${year}-${pad(month)}-${pad(day)} ${pad(hour)}:${pad(minute)}:${pad(second)}${timezone ? ` ${timezone}` : ""}`;
+  return text;
 }
 
 function parseDateTime(value) {
@@ -67,11 +65,11 @@ function parseDateTime(value) {
     const numeric = Number(text);
     return new Date(text.length === 13 ? numeric : numeric * 1000);
   }
-  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i);
+  const match = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i);
   if (!match) return null;
-  const [, year, month, day, hour, minute, second = "00", timezone] = match;
+  const [, year, month, day, hour = "00", minute = "00", second = "00", fraction = "", timezone] = match;
   const parts = [year, month, day, hour, minute, second].map(Number);
-  const utcCandidate = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5]));
+  const utcCandidate = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5], Number(fraction.padEnd(3, "0"))));
   if (
     utcCandidate.getUTCFullYear() !== parts[0] ||
     utcCandidate.getUTCMonth() !== parts[1] - 1 ||

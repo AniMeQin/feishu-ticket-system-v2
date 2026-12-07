@@ -224,14 +224,17 @@ function createHandler(service) {
         const result = job === "sync"
           ? await service.sync(recordId ? { recordId } : {})
           : job === "auto-close" ? await service.autoCloseDue() : await service.checkSla();
+        const partial = result.failed > 0 || result.notificationFailed > 0;
         console.log(JSON.stringify({
           type: "scheduled_job",
-          phase: "completed",
+          phase: partial ? "partial_failure" : "completed",
           job,
           durationMs: Date.now() - startedAt,
           result
         }));
-        return json(200, { code: 0, msg: "ok", data: result });
+        return partial
+          ? json(500, { code: 500, msg: "partial_failure", data: result })
+          : json(200, { code: 0, msg: "ok", data: result });
       } catch (error) {
         console.error(JSON.stringify({
           type: "scheduled_job",

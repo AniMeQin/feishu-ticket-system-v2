@@ -338,3 +338,30 @@ test("event deduplication expires instead of remembering an event forever", () =
   assert.equal(beginEvent("test-expiry", 301001), "");
   releaseEvent("test-expiry");
 });
+
+test("ISO fractional seconds preserve the instant and Shanghai date formats", () => {
+  const { parseDateTime } = require("../src/time");
+  const instant = parseDateTime("2026-12-07T02:30:00Z").getTime();
+  assert.equal(parseDateTime("2026-12-07T02:30:00.000Z").getTime(), instant);
+  assert.equal(parseDateTime("2026-12-07T10:30:00.123+08:00").getTime(), instant + 123);
+  assert.equal(parseDateTime("2026.12.7 10:30:00.1").getTime(), instant + 100);
+  assert.equal(parseDateTime("2026-02-30T00:00:00.123Z"), null);
+});
+
+test("pending card repair reuses the original send key after message ID writeback fails", async () => {
+  const f = fixture({ [F.groupMessageId]: "", [F.description]: "测试", [F.submittedBy]: [{ id: "ou_reporter" }] });
+  const keys = [];
+  f.feishu.sendCardToChat = async (_chat, _card, key) => {
+    keys.push(key);
+    return "om_test";
+  };
+  const update = f.repository.update;
+  f.repository.update = async () => { throw new Error("writeback failed"); };
+  await assert.rejects(f.service.initialize("rec_test"), /writeback failed/);
+  f.repository.update = update;
+  assert.equal((await f.service.sync({ recordId: "rec_test" })).failed, 0);
+  assert.equal(keys.length, 2);
+  assert.ok(keys[0]);
+  assert.equal(keys[1], keys[0]);
+  assert.equal(f.fields()[F.groupMessageId], "om_test");
+});
