@@ -2,9 +2,11 @@
 # Build a fresh archive so rebuilding cannot retain entries from an older ZIP.
 set -eu
 cd "$(dirname "$0")/.."
-tmpdir=$(mktemp -d "./.package.XXXXXX")
-trap 'rm -f "$tmpdir/bundle.zip"; rmdir "$tmpdir"' EXIT
-zip -q "$tmpdir/bundle.zip" app.js package.json scf_bootstrap \
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/feishu-package.XXXXXX")
+trap 'rm -f "$tmpdir/bundle.zip" "$tmpdir/scf_bootstrap"; rmdir "$tmpdir"' EXIT
+install -m 755 scf_bootstrap "$tmpdir/scf_bootstrap"
+(cd "$tmpdir" && zip -q bundle.zip scf_bootstrap)
+zip -q "$tmpdir/bundle.zip" app.js package.json \
   src/cards.js src/config.js src/domain.js src/feishu.js \
   src/repository.js src/server.js src/ticket-service.js src/time.js \
   docs/使用教程.md docs/字段与部署.md docs/系统运转逻辑.md docs/运维与故障排查.md \
