@@ -42,6 +42,7 @@ const FIELD = Object.freeze({
   sourceSubmittedAt: "提交时间",
   phone: "联系电话",
   submittedAt: "报修时间",
+  region: "区域",
   issueType: "故障类型",
   device: "故障设备",
   description: "故障现象",

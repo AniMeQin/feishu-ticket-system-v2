@@ -365,3 +365,10 @@ test("pending card repair reuses the original send key after message ID writebac
   assert.equal(keys[1], keys[0]);
   assert.equal(f.fields()[F.groupMessageId], "om_test");
 });
+
+test("ticket cards display the selected region and omit it for older records", () => {
+  for (const render of [cards.newTicket, cards.processing, cards.confirming, cards.closed, cards.overdue]) {
+    assert.match(render("rec_test", { 区域: "测试区域" }).elements[0].content, /\*\*区域\*\*：测试区域/);
+    assert.doesNotMatch(render("rec_test", {}).elements[0].content, /\*\*区域\*\*/);
+  }
+});

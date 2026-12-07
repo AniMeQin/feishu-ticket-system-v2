@@ -28,6 +28,7 @@ function summary(recordId, fields) {
     `**报修人**：${plain(fields[FIELD.reporter])}`,
     `**联系电话**：${plain(fields[FIELD.phone])}`,
     `**报修时间**：${dateTime(fields[FIELD.submittedAt])}`,
+    text(fields[FIELD.region]) ? `**区域**：${text(fields[FIELD.region])}` : "",
     `**故障类型**：${plain(fields[FIELD.issueType])}`,
     `**故障设备**：${plain(fields[FIELD.device])}`,
     `**故障现象**：${plain(fields[FIELD.description])}`,

@@ -7,7 +7,7 @@ const feishu = require("./feishu");
 const { TicketRepository } = require("./repository");
 const { TicketService } = require("./ticket-service");
 
-const VERSION = "1.1.13-lite";
+const VERSION = "1.1.14-lite";
 const seenEvents = new Map();
 
 function safeEqual(left, right) {
