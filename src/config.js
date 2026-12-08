@@ -62,7 +62,8 @@ const FIELD = Object.freeze({
   closedAt: "关闭时间",
   reworkCount: "返工次数",
   groupMessageId: "当前群卡片 ID",
-  reporterMessageId: "当前用户卡片 ID"
+  reporterMessageId: "当前用户卡片 ID",
+  cardActionReceipt: "最近卡片操作凭据"
 });
 
 const EVENT_FIELD = Object.freeze({
@@ -97,6 +98,13 @@ const config = {
   // Feishu requires card callbacks to finish within three seconds. Keep a
   // small transport margin while allowing one Bitable read plus one write.
   cardCallbackBudgetMs: Math.min(2850, positiveNumber("CARD_CALLBACK_BUDGET_MS", 2850)),
+  cardActionAsyncEnabled: env("CARD_ACTION_ASYNC_ENABLED") === "1",
+  cardActionQueue: {
+    eventBusId: env("CARD_ACTION_EVENT_BUS_ID"),
+    region: env("CARD_ACTION_EVENT_BUS_REGION", env("TENCENTCLOUD_REGION", "ap-shanghai")),
+    token: env("CARD_ACTION_WORKER_TOKEN")
+  },
+  cardActionWorkerToken: env("CARD_ACTION_WORKER_TOKEN"),
   slaHours: {
     P1: positiveNumber("SLA_P1_HOURS", 1),
     P2: positiveNumber("SLA_P2_HOURS", 2),
@@ -120,6 +128,8 @@ function readiness() {
     FEISHU_IT_OPEN_IDS: config.itOpenIds.length ? "configured" : ""
   };
   const missing = Object.entries(required).filter(([, value]) => !value).map(([name]) => name);
+  if (config.cardActionAsyncEnabled && !config.cardActionQueue.eventBusId) missing.push("CARD_ACTION_EVENT_BUS_ID");
+  if (config.cardActionQueue.eventBusId && !config.cardActionWorkerToken) missing.push("CARD_ACTION_WORKER_TOKEN");
   return { ready: missing.length === 0, missing };
 }
 

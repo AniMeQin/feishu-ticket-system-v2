@@ -9,6 +9,8 @@ const { DomainError, accept, extend } = require("../src/domain");
 const { formatDateTime } = require("../src/time");
 const cards = require("../src/cards");
 const { createHandler, beginEvent, completeEvent, releaseEvent } = require("../src/server");
+const { actionJob, createActionQueue, EVENT_SOURCE, EVENT_TYPE, sealActionEvent, openActionEvent } = require("../src/card-action-queue");
+const { createWorker } = require("../worker");
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const actor = { open_id: "ou_it", name: "IT" };
 const input = () => ({ version: 1, promisedAt: Date.now() + 7200000 });
@@ -371,4 +373,201 @@ test("ticket cards display the selected region and omit it for older records", (
     assert.match(render("rec_test", { 区域: "测试区域" }).elements[0].content, /\*\*区域\*\*：测试区域/);
     assert.doesNotMatch(render("rec_test", {}).elements[0].content, /\*\*区域\*\*/);
   }
+});
+
+function queuedJob(eventId, action = "accept", version = 1, options = {}) {
+  return actionJob({
+    name: action, recordId: "rec_test", input: { promisedAt: "", progress: "", resolution: "", reason: "", version, ...options.input }
+  }, options.actor || actor, eventId);
+}
+
+function queuedRequest(job, token = "test-worker-token") {
+  const req = Readable.from([Buffer.from(JSON.stringify(job))]);
+  req.url = "/jobs/card-action";
+  req.method = "POST";
+  req.headers = { authorization: `Bearer ${token}` };
+  return req;
+}
+
+function bridgeEvent(job) {
+  return { source: EVENT_SOURCE, type: EVENT_TYPE, data: sealActionEvent(job, "test-worker-token") };
+}
+
+test("async callback acknowledges durable acceptance and remains responsive while a slow write is in flight", async (t) => {
+  const saved = { verificationToken: config.verificationToken, encryptKey: config.encryptKey };
+  Object.assign(config, { verificationToken: "test-verification", encryptKey: "test-encryption" });
+  t.after(() => {
+    Object.assign(config, saved);
+    for (const id of ["test-queue-accept", "test-queue-second"]) releaseEvent(id);
+  });
+  const f = fixture();
+  const jobs = [];
+  const originalUpdate = f.repository.update;
+  let releaseWrite;
+  const blockedWrite = new Promise((resolve) => { releaseWrite = resolve; });
+  let writeStarted;
+  const started = new Promise((resolve) => { writeStarted = resolve; });
+  f.repository.update = async (recordId, update, options) => {
+    assert.match(options.clientToken, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-8[\da-f]{3}-[\da-f]{12}$/);
+    assert.ok(options.deadlineAt - Date.now() > 3000);
+    writeStarted();
+    await blockedWrite;
+    return originalUpdate(recordId, update);
+  };
+  let allowEnqueue;
+  const queueAcknowledgement = new Promise((resolve) => { allowEnqueue = resolve; });
+  const handler = createHandler(f.service, {
+    workerToken: "test-worker-token",
+    enqueueAction: async (job) => { jobs.push(job); await queueAcknowledgement; return "request-id"; }
+  });
+  let acknowledged = false;
+  const firstResponse = handler(callback("test-queue-accept")).then((response) => { acknowledged = true; return response; });
+  await delay(0);
+  assert.equal(jobs.length, 1);
+  assert.equal(acknowledged, false);
+  assert.equal(f.writes.length, 0);
+  allowEnqueue();
+  const accepted = await firstResponse;
+  assert.match(accepted.body.toast.content, /已收到，正在处理/);
+  assert.equal(accepted.body.card, undefined);
+  assert.deepEqual(await handler(callback("test-queue-accept")), accepted);
+  assert.equal(jobs.length, 1);
+  assert.equal((await handler(queuedRequest(jobs[0], "wrong-token"))).status, 401);
+  assert.equal((await handler(queuedRequest({ ...jobs[0], input: { version: "1" } }))).status, 400);
+  const worker = createWorker({ baseUrl: "https://test.invalid", token: "test-worker-token" }, async (url, request) => {
+    assert.equal(url.pathname, "/jobs/card-action");
+    const job = JSON.parse(request.body);
+    const response = await handler(queuedRequest(job, request.headers.Authorization.slice(7)));
+    return Response.json(response.body, { status: response.status });
+  });
+  await assert.rejects(worker(jobs[0]), /Invalid card action event/);
+  const running = worker(bridgeEvent(jobs[0]));
+  try {
+    await started;
+    const second = await handler(callback("test-queue-second"));
+    assert.match(second.body.toast.content, /已收到，正在处理/);
+    assert.equal(jobs.length, 2);
+    assert.equal(f.writes.length, 0);
+  } finally {
+    releaseWrite();
+  }
+  assert.equal((await running).outcome, "applied");
+  assert.equal((await worker(JSON.stringify(bridgeEvent(jobs[1])))).outcome, "stale");
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.fields()[F.status], S.processing);
+});
+
+test("unconfirmed enqueue does not claim acceptance and the same event can be dispatched again", async (t) => {
+  const saved = { verificationToken: config.verificationToken, encryptKey: config.encryptKey };
+  Object.assign(config, { verificationToken: "test-verification", encryptKey: "test-encryption" });
+  t.after(() => { Object.assign(config, saved); releaseEvent("test-queue-retry"); });
+  const jobs = [];
+  const handler = createHandler({}, { enqueueAction: async (job) => {
+    jobs.push(job);
+    if (jobs.length === 1) throw new Error("timeout");
+    return "request-id";
+  } });
+  const first = await handler(callback("test-queue-retry"));
+  assert.match(first.body.toast.content, /暂未确认是否受理/);
+  assert.match((await handler(callback("test-queue-retry"))).body.toast.content, /已收到/);
+  assert.equal(jobs[0].id, jobs[1].id);
+});
+
+test("reopened user card and failed sync are retried after a restart without writing the transition again", async () => {
+  const f = fixture({ [F.status]: S.confirming, [F.version]: 3, [F.reporterMessageId]: "om_confirmation" });
+  const job = queuedJob("reporter-reopens", "reporter_reopen", 3, { actor: { open_id: "ou_reporter", name: "Reporter" } });
+  const patched = [];
+  f.feishu.updateCard = async (messageId) => {
+    if (messageId === "om_confirmation") throw new Error("temporary refresh failure");
+    patched.push(messageId);
+  };
+  const first = createHandler(f.service, { workerToken: "test-worker-token" });
+  assert.equal((await first(queuedRequest(job))).status, 503);
+  assert.deepEqual(patched, ["om_group"]);
+  assert.equal(f.fields()[F.reworkCount], 1);
+  assert.equal(f.fields()[F.reporterMessageId], "");
+  const restarted = new TicketService(f.repository, { ...f.feishu, updateCard: async (id) => patched.push(id) });
+  const retried = await createHandler(restarted, { workerToken: "test-worker-token" })(queuedRequest(job));
+  assert.equal(retried.body.data.outcome, "replayed");
+  assert.ok(patched.includes("om_confirmation"));
+  assert.equal(f.writes.length, 1);
+});
+
+test("async completion recovers a lost write response and notifies the reporter once", async () => {
+  const f = fixture({ [F.status]: S.processing, [F.version]: 2, [F.assigneeOpenId]: actor.open_id });
+  const sent = [];
+  f.feishu.sendCardToUser = async (openId, card) => { sent.push({ openId, card }); return "om_user"; };
+  const invalid = queuedJob("empty-completion", "complete", 2);
+  assert.deepEqual(await f.service.runQueuedAction(invalid), { outcome: "rejected", code: "INVALID_INPUT" });
+  assert.equal(f.writes.length, 0);
+  assert.equal(sent[0].openId, actor.open_id);
+  assert.match(JSON.stringify(sent[0].card), /请填写处理结果/);
+  const update = f.repository.update;
+  f.repository.update = async (id, fields) => {
+    const result = await update(id, fields);
+    if (F.version in fields) throw new FeishuTimeoutError();
+    return result;
+  };
+  const completed = queuedJob("valid-completion", "complete", 2, { input: { resolution: "已修复" } });
+  assert.deepEqual(await f.service.runQueuedAction(completed), { outcome: "applied" });
+  assert.deepEqual(await f.service.runQueuedAction(completed), { outcome: "replayed" });
+  assert.deepEqual(sent.map(({ openId }) => openId), [actor.open_id, "ou_reporter"]);
+  assert.equal(f.fields()[F.status], S.confirming);
+  assert.equal(f.writes.filter((update) => F.version in update).length, 1);
+});
+
+test("EventBridge publication is signed, encrypts the job, and requires a successful receipt", async (t) => {
+  t.mock.method(Date, "now", () => 1800000000000);
+  const variables = {
+    TENCENTCLOUD_RUNENV: "SCF", TENCENTCLOUD_SECRETID: "mock-env-id",
+    TENCENTCLOUD_SECRETKEY: "mock-env-key", TENCENTCLOUD_SESSIONTOKEN: "mock-env-token"
+  };
+  const saved = Object.fromEntries(Object.keys(variables).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, variables);
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const job = queuedJob("test-scf-wire");
+  let accepted = true;
+  const send = createActionQueue({ eventBusId: "eb-test", region: "ap-shanghai", token: "test-worker-token" }, async (url, request) => {
+    assert.equal(url, "https://eb.tencentcloudapi.com/");
+    const params = JSON.parse(request.body);
+    assert.equal(params.EventBusId, "eb-test");
+    assert.equal(params.EventList[0].Type, EVENT_TYPE);
+    assert.equal(params.EventList[0].Source, EVENT_SOURCE);
+    assert.ok(!request.body.includes(job.actor.open_id));
+    assert.deepEqual(openActionEvent(params.EventList[0].Data, "test-worker-token"), job);
+    assert.equal(request.headers["X-TC-Token"], "mock-request-token");
+    assert.equal(request.headers["X-TC-Action"], "PutEvents");
+    assert.match(request.headers.Authorization, /^TC3-HMAC-SHA256 Credential=mock-request-id\//);
+    assert.ok(request.signal instanceof AbortSignal);
+    return Response.json({ Response: accepted ? { RequestId: "event-request-id" } : {} });
+  });
+  const options = {
+    deadlineAt: Date.now() + 1500,
+    headers: { "x-scf-secret-id": "mock-request-id", "x-scf-secret-key": "mock-request-key", "x-scf-session-token": "mock-request-token" }
+  };
+  assert.equal(await send(job, options), "event-request-id");
+  accepted = false;
+  await assert.rejects(send(job, options), { code: "QUEUE_NOT_CONFIRMED" });
+});
+
+test("an authenticated deployment probe makes a round trip without calling the ticket service", async () => {
+  const probeId = "c5a48d2ae10b451fba2f2b443015a60f";
+  const queued = [];
+  const handler = createHandler({}, { workerToken: "test-worker-token", queueAction: async (event) => {
+    queued.push(event);
+    return "probe-request-id";
+  } });
+  const worker = createWorker({ baseUrl: "https://test.invalid", token: "test-worker-token" }, async (_url, request) => {
+    const res = await handler(queuedRequest(JSON.parse(request.body), request.headers.Authorization.slice(7)));
+    return Response.json(res.body, { status: res.status });
+  });
+  assert.equal((await worker({ probeId })).outcome, "probe_published");
+  assert.deepEqual(queued, [{ probeId }]);
+  assert.equal((await worker(bridgeEvent(queued[0]))).outcome, "probe_received");
+  assert.equal(queued.length, 1);
 });

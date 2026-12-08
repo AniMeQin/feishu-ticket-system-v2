@@ -16,6 +16,10 @@ function stableUuid(prefix, value) {
   return `${prefix}-${digest}`;
 }
 
+function actionWriteToken(jobId) {
+  return `${jobId.slice(0, 8)}-${jobId.slice(8, 12)}-4${jobId.slice(13, 16)}-8${jobId.slice(17, 20)}-${jobId.slice(20, 32)}`;
+}
+
 function firstPerson(value) {
   const person = Array.isArray(value) ? value[0] : value;
   if (!person || typeof person !== "object") return {};
@@ -357,11 +361,10 @@ class TicketService {
     }
     this.pendingWrites.set(recordId, { update, expiresAt: Date.now() + 60000 });
     const writePromise = Promise.resolve()
-      .then(() => this.repository.update(
-        recordId,
-        update,
-        this.actionRequestOptions(options.deadlineAt, config.cardCallbackBudgetMs, 100)
-      ))
+      .then(() => this.repository.update(recordId, update, {
+        ...this.actionRequestOptions(options.deadlineAt, options.jobId ? 8000 : config.cardCallbackBudgetMs, 100),
+        clientToken: options.jobId ? actionWriteToken(options.jobId) : undefined
+      }))
       .then((record) => {
         if (record && updateMatches(record.fields, update)) {
           return { kind: "confirmed", source: "write_response", record };
@@ -449,7 +452,7 @@ class TicketService {
     try {
       record = await this.repository.get(
         recordId,
-        this.actionRequestOptions(options.deadlineAt, config.cardCallbackBudgetMs, 900)
+        this.actionRequestOptions(options.deadlineAt, options.jobId ? 8000 : config.cardCallbackBudgetMs, 900)
       );
     } catch (error) {
       if (isTimeoutError(error) || error.code === "ACTION_TIMEOUT") {
@@ -459,6 +462,11 @@ class TicketService {
     }
     if (!record) throw new domain.DomainError("NOT_FOUND", "工单不存在。");
     const before = record.fields || {};
+    const [receipt, reopenedMessageId] = domain.text(before[FIELD.cardActionReceipt]).split(":");
+    if (options.jobId && receipt === options.jobId && domain.versionOf(before) === input.version + 1) {
+      this.pendingWrites.delete(recordId);
+      return { outcome: "replayed", reopenedMessageId, fields: before };
+    }
     const pending = this.pendingWrites.get(recordId);
     if (pending) {
       if (domain.versionOf(before) >= domain.versionOf(pending.update) || pending.expiresAt <= Date.now()) {
@@ -473,24 +481,25 @@ class TicketService {
     });
     let update;
     let actionLabel;
+    const now = options.jobId ? new Date(options.requestedAt) : new Date();
     try {
       if (actionName === "accept") {
-        update = domain.accept(before, actor, input, this.roles);
+        update = domain.accept(before, actor, input, this.roles, now);
         actionLabel = "接单";
       } else if (actionName === "reject") {
-        update = domain.reject(before, actor, input, this.roles);
+        update = domain.reject(before, actor, input, this.roles, now);
         actionLabel = "拒绝并关闭";
       } else if (actionName === "update_progress") {
         update = domain.updateProgress(before, actor, input, this.roles);
         actionLabel = "更新进展";
       } else if (actionName === "extend") {
-        update = domain.extend(before, actor, input, this.roles);
+        update = domain.extend(before, actor, input, this.roles, now);
         actionLabel = "延期";
       } else if (actionName === "complete") {
-        update = domain.complete(before, actor, input, this.roles);
+        update = domain.complete(before, actor, input, this.roles, now);
         actionLabel = "提交处理结果";
       } else if (actionName === "reporter_confirm") {
-        update = domain.reporterConfirm(before, actor, input);
+        update = domain.reporterConfirm(before, actor, input, now);
         actionLabel = "用户确认恢复";
       } else if (actionName === "reporter_reopen") {
         update = domain.reporterReopen(before, actor, input);
@@ -501,6 +510,7 @@ class TicketService {
     } catch (error) {
       if (error instanceof domain.DomainError && error.code === "STALE_CARD") {
         const result = {
+          outcome: "stale",
           card: cards.cardFor(recordId, before),
           message: "已刷新为工单的最新状态，请按当前卡片继续操作。",
           status: domain.text(before[FIELD.status]),
@@ -515,6 +525,8 @@ class TicketService {
       throw error;
     }
 
+    const previousReporterCard = actionName === "reporter_reopen" ? domain.text(before[FIELD.reporterMessageId]) : "";
+    if (options.jobId) update[FIELD.cardActionReceipt] = `${options.jobId}:${previousReporterCard}`;
     const confirmationResult = await this.persistActionUpdate(recordId, update, options);
     const confirmedRecord = confirmationResult.record;
     const confirmation = confirmationResult.source;
@@ -532,6 +544,8 @@ class TicketService {
       actionLabel,
       this.actionDetail(actionName, before, update, input)
     );
+
+    if (options.jobId) return { outcome: "applied", reopenedMessageId: previousReporterCard, fields: persisted };
 
     if (["reporter_confirm", "reporter_reopen"].includes(actionName)) {
       if (actionName === "reporter_reopen") {
@@ -554,6 +568,37 @@ class TicketService {
     };
     this.logActionPhase(options, "card_ready", { status: result.status, version: result.version });
     return result;
+  }
+
+  async runQueuedAction(job) {
+    const { id, action, recordId, actor, input, requestedAt } = job;
+    let result;
+    try {
+      result = await this.action(action, recordId, actor, input, {
+        eventId: id, jobId: id, requestedAt, deadlineAt: Date.now() + 25000
+      });
+    } catch (error) {
+      if (!(error instanceof domain.DomainError) ||
+          !["NOT_FOUND", "ACTOR_REQUIRED", "FORBIDDEN", "INVALID_INPUT", "INVALID_STATE"].includes(error.code)) throw error;
+      const messageId = await this.retryOperation(
+        () => this.feishu.sendCardToUser(domain.actorId(actor), cards.error(error.message), stableUuid("action-error", id)),
+        { recordId, operation: "notify_card_action_rejection" }
+      );
+      if (!messageId) throw new domain.DomainError("CARD_REJECTION_NOTICE_FAILED", "操作未完成，通知结果待确认。");
+      return { outcome: "rejected", code: error.code };
+    }
+
+    const sync = this.sync({ recordId });
+    const refresh = result.reopenedMessageId && this.retryOperation(
+      () => this.feishu.updateCard(result.reopenedMessageId,
+        cards.reporterResult(recordId, result.fields, "已退回继续处理", "IT 将继续处理该工单。", "orange")),
+      { recordId, operation: "refresh_reopened_reporter_card" }
+    );
+    const [synced, refreshed] = await Promise.allSettled([sync, refresh]);
+    if (synced.status === "rejected") throw synced.reason;
+    if (refreshed.status === "rejected") throw refreshed.reason;
+    if (synced.value.failed > 0) throw new domain.DomainError("CARD_SYNC_FAILED", "工单卡片同步失败，等待重试。");
+    return { outcome: result.outcome };
   }
 
   async repairReporterConfirmation(record, result) {

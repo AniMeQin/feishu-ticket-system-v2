@@ -6,8 +6,9 @@ const cards = require("./cards");
 const feishu = require("./feishu");
 const { TicketRepository } = require("./repository");
 const { TicketService } = require("./ticket-service");
+const { CARD_ACTIONS, actionJob, validActionJob, validProbeId, createActionQueue } = require("./card-action-queue");
 
-const VERSION = "1.1.14-lite";
+const VERSION = "1.1.16-lite";
 const seenEvents = new Map();
 
 function safeEqual(left, right) {
@@ -132,16 +133,6 @@ function normalizeDateTimeFormValue(value) {
   return "";
 }
 
-const CARD_ACTIONS = new Set([
-  "accept",
-  "reject",
-  "update_progress",
-  "extend",
-  "complete",
-  "reporter_confirm",
-  "reporter_reopen"
-]);
-
 function normalizeActionName(action, value) {
   for (const candidate of [action && action.name, action && action.tag, value && value.action]) {
     const name = normalizeFormValue(candidate);
@@ -190,7 +181,20 @@ function extractRecordIds(body) {
   return Array.from(ids);
 }
 
-function createHandler(service) {
+function createHandler(service, {
+  queueAction = config.cardActionQueue.eventBusId ? createActionQueue(config.cardActionQueue) : null,
+  enqueueAction = config.cardActionAsyncEnabled ? queueAction : null,
+  workerToken = config.cardActionWorkerToken
+} = {}) {
+  let mutations = Promise.resolve();
+  function runMutation(task) {
+    if (!enqueueAction && !workerToken) return task();
+    // Keep writes and their dependent syncs in one lane while callbacks can enqueue in parallel.
+    const result = mutations.then(task);
+    mutations = result.catch(() => {});
+    return result;
+  }
+
   return async function handle(req) {
     const url = new URL(req.url, "http://localhost");
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
@@ -199,10 +203,49 @@ function createHandler(service) {
         msg: "ok",
         version: VERSION,
         commit: config.appCommit,
+        cardActionMode: enqueueAction ? "queued" : "synchronous",
         slaCalendarYears: [2026],
         ...readiness(),
         time: new Date().toISOString()
       });
+    }
+
+    if (req.method === "POST" && url.pathname === "/jobs/card-action") {
+      if (workerToken === config.internalJobToken || !validJobAuthorization(req.headers.authorization, workerToken)) {
+        return json(401, { code: 401, msg: "unauthorized" });
+      }
+      const job = await readOptionalJson(req);
+      if (validProbeId(job?.probeId) && typeof job.publish === "boolean") {
+        try {
+          const requestId = job.publish ? await queueAction({ probeId: job.probeId }, {
+            headers: req.headers, deadlineAt: Date.now() + 2200
+          }) : "";
+          const outcome = job.publish ? "probe_published" : "probe_received";
+          console.log(JSON.stringify({ type: "card_action_probe", outcome, probeId: job.probeId, requestId }));
+          return json(200, { code: 0, data: { outcome } });
+        } catch (error) {
+          const code = error.code || "QUEUE_ERROR";
+          console.error(JSON.stringify({ type: "card_action_probe", outcome: "probe_failed", probeId: job.probeId, code }));
+          return json(503, { code: 503, msg: code });
+        }
+      }
+      if (!validActionJob(job)) return json(400, { code: 400, msg: "invalid card action job" });
+      const startedAt = Date.now();
+      try {
+        const result = await runMutation(() => service.runQueuedAction(job));
+        console.log(JSON.stringify({
+          type: "card_action_worker", phase: "completed", jobId: job.id, recordId: job.recordId,
+          action: job.action, durationMs: Date.now() - startedAt, ...result
+        }));
+        return json(200, { code: 0, data: result });
+      } catch (error) {
+        console.error(JSON.stringify({
+          type: "card_action_worker", phase: "failed", jobId: job.id, recordId: job.recordId,
+          action: job.action, durationMs: Date.now() - startedAt,
+          code: error.code || "UNEXPECTED_ERROR", apiCode: error.apiCode || 0, requestId: error.requestId || ""
+        }));
+        return json(503, { code: 503, msg: "card action execution failed" });
+      }
     }
 
     if (req.method === "POST" && ["/jobs/sync", "/jobs/sla", "/jobs/auto-close"].includes(url.pathname)) {
@@ -221,9 +264,9 @@ function createHandler(service) {
         recordId
       }));
       try {
-        const result = job === "sync"
-          ? await service.sync(recordId ? { recordId } : {})
-          : job === "auto-close" ? await service.autoCloseDue() : await service.checkSla();
+        const result = await runMutation(() => job === "sync"
+          ? service.sync(recordId ? { recordId } : {})
+          : job === "auto-close" ? service.autoCloseDue() : service.checkSla());
         const partial = result.failed > 0 || result.notificationFailed > 0;
         console.log(JSON.stringify({
           type: "scheduled_job",
@@ -285,7 +328,7 @@ function createHandler(service) {
       if (eventStatus) {
         const response = seenEvents.get(eventId)?.response;
         return json(200, response || (isCardActionCallback(body)
-          ? cardResponse("该操作正在处理，请勿重复点击。", null, "warning")
+          ? cardResponse(enqueueAction ? "正在确认是否受理，请勿重复点击。" : "该操作正在处理，请勿重复点击。", null, "warning")
           : { code: 0, msg: eventStatus === "completed" ? "duplicate ignored" : "event processing" }));
       }
 
@@ -319,8 +362,37 @@ function createHandler(service) {
           recordId: parsed.recordId,
           durationMs: 0
         }));
+        if (enqueueAction) {
+          const job = actionJob(parsed, extractActor(body), eventId, body.header?.create_time, requestStartedAt);
+          if (!job) {
+            const response = cardResponse("操作人或卡片参数不完整，请使用最新卡片。", null, "error");
+            completeEvent(eventId, Date.now(), response);
+            return json(200, response);
+          }
+          try {
+            const queueRequestId = await enqueueAction(job, {
+              headers: req.headers,
+              deadlineAt: requestStartedAt + Math.min(2200, config.cardCallbackBudgetMs - 200)
+            });
+            const response = cardResponse("已收到，正在处理。卡片将在处理完成后刷新。");
+            completeEvent(eventId, Date.now(), response);
+            console.log(JSON.stringify({
+              type: "card_action", phase: "queued", eventId: eventId || "", jobId: job.id,
+              action: job.action, recordId: job.recordId, queueRequestId, durationMs: Date.now() - actionStartedAt
+            }));
+            return json(200, response);
+          } catch (error) {
+            releaseEvent(eventId);
+            console.error(JSON.stringify({
+              type: "card_action", phase: "queue_unconfirmed", eventId: eventId || "", jobId: job.id,
+              action: job.action, recordId: job.recordId, code: error.code || error.name || "QUEUE_ERROR",
+              durationMs: Date.now() - actionStartedAt
+            }));
+            return json(200, cardResponse("暂未确认是否受理，请稍后查看卡片状态。", null, "warning"));
+          }
+        }
         try {
-          const result = await service.action(
+          const result = await runMutation(() => service.action(
             parsed.name,
             parsed.recordId,
             extractActor(body),
@@ -329,7 +401,7 @@ function createHandler(service) {
               deadlineAt: requestStartedAt + config.cardCallbackBudgetMs,
               eventId: eventId || ""
             }
-          );
+          ));
           const response = cardResponse(result.message, result.card, "success");
           completeEvent(eventId, Date.now(), response);
           console.log(JSON.stringify({
@@ -369,8 +441,12 @@ function createHandler(service) {
       }
 
       try {
-        const initialized = [];
-        for (const recordId of extractRecordIds(body)) initialized.push(await service.initialize(recordId, extractActor(body)));
+        const recordIds = extractRecordIds(body);
+        const initialized = recordIds.length ? await runMutation(async () => {
+          const results = [];
+          for (const recordId of recordIds) results.push(await service.initialize(recordId, extractActor(body)));
+          return results;
+        }) : [];
         completeEvent(eventId);
         return json(200, { code: 0, msg: "ok", initialized });
       } catch (error) {
@@ -394,8 +470,8 @@ function send(res, result) {
   res.end(payload);
 }
 
-function createServer(service = new TicketService(new TicketRepository(feishu), feishu)) {
-  const handler = createHandler(service);
+function createServer(service = new TicketService(new TicketRepository(feishu), feishu), options) {
+  const handler = createHandler(service, options);
   return http.createServer(async (req, res) => {
     try {
       send(res, await handler(req));
@@ -408,6 +484,9 @@ function createServer(service = new TicketService(new TicketRepository(feishu), 
 }
 
 function start() {
+  if (config.cardActionWorkerToken && config.cardActionWorkerToken === config.internalJobToken) {
+    throw new Error("CARD_ACTION_WORKER_TOKEN must differ from FEISHU_INTERNAL_JOB_TOKEN");
+  }
   const state = readiness();
   if (!state.ready) throw new Error(`Missing required configuration: ${state.missing.join(", ")}`);
   const server = createServer();

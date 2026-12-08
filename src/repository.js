@@ -18,15 +18,18 @@ class TicketRepository {
 
   update(recordId, fields, requestOptions = {}) {
     this.requireConfig();
+    const { clientToken, ...options } = requestOptions;
     const usesPerson = [FIELD.reporter, FIELD.assignee].some(
       (name) => Array.isArray(fields[name]) && fields[name].length > 0
     );
+    const params = usesPerson ? { user_id_type: "open_id" } : {};
+    if (clientToken) params.client_token = clientToken;
     return this.feishu.updateRecord(
       config.ticketTableId,
       recordId,
       fields,
-      usesPerson ? { user_id_type: "open_id" } : {},
-      requestOptions
+      params,
+      options
     );
   }
 
